@@ -3381,7 +3381,9 @@ async function checkForUpdate() {
     badge.hidden = false;
     badge.textContent = `Update to ${info.version}`;
     badge.title = info.note || `You have ${info.current}. Released ${info.published}.`;
-    badge.addEventListener("click", async () => {
+    // One handler, set and replaced through onclick: once the update is in
+    // place the same badge restarts the app instead of updating again.
+    badge.onclick = async () => {
       // Where the program can replace its own file, do that. Otherwise
       // fall back to opening the download, which is all that is possible
       // when running from source or from a folder we cannot write to.
@@ -3402,19 +3404,48 @@ async function checkForUpdate() {
       try {
         const { job } = await api("/api/update/apply", { url: info.binary });
         await runJob(job, `Installing ${info.version}`);
-        badge.textContent = "Restart to finish";
-        badge.disabled = false;
-        badge.title = "The new version is in place and starts with the next launch.";
-        badge.onclick = null;
       } catch (error) {
         badge.disabled = false;
         toast(error.message, "bad");
         $("jobDialog").close();
+        return;
       }
-    });
+      badge.textContent = "Restart to finish";
+      badge.disabled = false;
+      badge.title = `${info.version} is in place; restart to start using it.`;
+      badge.onclick = () => restartApp(info.version);
+      if (await ask(`${info.version} is installed`, "Restart now to start using it?",
+                    { ok: "Restart now", cancel: "Later" })) {
+        restartApp(info.version);
+      }
+    };
   } catch (error) {
     // A failed update check is never worth interrupting anyone over.
   }
+}
+
+// Start the app again: after an update, as the new version. The new copy
+// waits for this one to close, then opens its own window.
+async function restartApp(version = "") {
+  const running = S.busy || S.installs.some((t) => ACTIVE.includes(t.status)) ||
+    (S.torrents.items || []).some((t) => t.state !== "done" && !t.missing);
+  if (running && !(await ask("Restart now?",
+      "Installs or downloads are still running. Restarting stops them; downloads pick up " +
+      "where they stopped when the app is back.", { ok: "Restart anyway" }))) return;
+  const badge = $("updateBadge");
+  badge.disabled = true;
+  badge.textContent = "Restarting\u2026";
+  try {
+    await api("/api/restart", {});
+  } catch (error) {
+    badge.disabled = false;
+    badge.textContent = "Restart to finish";
+    toast(error.message, "bad");
+    return;
+  }
+  // This window closes in a moment. In a browser tab, the new copy opens
+  // a tab of its own: this one has nothing left to talk to.
+  toast(version ? `Starting ${version}\u2026` : "Restarting\u2026");
 }
 
 boot().then(wire).then(restoreSession).then(() => {

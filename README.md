@@ -30,6 +30,21 @@ installed.
 Building one yourself, or having GitHub build it for Windows, macOS and
 Linux without owning those machines, is covered in `BUILDING.md`.
 
+## Updating
+
+When a newer release is published on GitHub, the main window shows an
+**Update to vX** badge. Pressing it downloads the new program and swaps it
+in place of the running one (a running program cannot be overwritten, but
+it can be renamed: the old file is moved aside and deleted on the next
+start). Then it offers to **Restart now**; *Later* leaves a **Restart to
+finish** badge that does the same. Restarting starts the new version with
+the same options and closes this one, the new copy waiting until this one
+is gone; if installs or downloads are running it asks first, since
+restarting stops them (downloads pick up where they stopped).
+
+A copy that cannot replace its own file (run from source, or from a
+folder it may not write to) offers the download page instead.
+
 ## Running it without installing anything
 
 Double-click **run.bat** on Windows. It checks whether Python is already

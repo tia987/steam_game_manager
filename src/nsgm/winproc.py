@@ -496,6 +496,29 @@ _SYNCHRONIZE = 0x00100000
 _INFINITE = 0xFFFFFFFF
 
 
+def wait_for_exit(pid: int, timeout: float = 20.0) -> bool:
+    """Wait until process ``pid`` has ended, at most ``timeout`` seconds. True if it has."""
+    import time
+    if not pid:
+        return True
+    if IS_WINDOWS:
+        handle = _kernel32.OpenProcess(_SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return True                     # already gone
+        try:
+            return _kernel32.WaitForSingleObject(handle, int(timeout * 1000)) == 0
+        finally:
+            _kernel32.CloseHandle(handle)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def exit_with_parent(pid: int, on_exit) -> None:
     """Call ``on_exit`` as soon as process ``pid`` ends; a background watch.
 

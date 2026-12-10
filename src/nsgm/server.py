@@ -775,6 +775,16 @@ class Handler(BaseHTTPRequestHandler):
                 job = library.start_job(update_job, url)
                 return json_response(self, {"job": job.id})
 
+            if path == "/api/restart":
+                # Start again: after an update, the new version. The new copy
+                # waits for this one, which closes the way Quit does.
+                try:
+                    pid = updater.relaunch()
+                except (OSError, updater.UpdateError) as exc:
+                    return json_response(self, {"error": f"Could not start it again: {exc}"}, 500)
+                threading.Thread(target=shutdown, args=(0.5,), daemon=True).start()
+                return json_response(self, {"restarting": True, "pid": pid})
+
             if path == "/api/quit":
                 # Browser mode has no window to close, so there has to be a
                 # way out that is not Task Manager. ``nsgm --quit-store``

@@ -48,7 +48,12 @@ def main() -> int:
     # Passed by the elevated copy to itself, so declining or failing the
     # prompt can never turn into a loop of relaunches.
     parser.add_argument("--no-elevate", action="store_true", help=argparse.SUPPRESS)
+    # Passed by a copy restarting itself (after an update): wait for it to close.
+    parser.add_argument("--after-pid", type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.after_pid:
+        winproc.wait_for_exit(args.after_pid, timeout=20)
 
     if args.quit_store:
         from . import running

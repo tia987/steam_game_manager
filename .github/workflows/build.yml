@@ -284,6 +284,14 @@ jobs:
           # Nothing is running here, so this must say so and succeed.
           "dist/${{ matrix.binary }}" --quit-store
 
+      # What the update badge's "Restart" does, with the real one-file
+      # build: the new copy must unpack itself afresh (not reuse the old
+      # copy's folder, deleted as it exits) and come back as a new process.
+      - name: Check the binary restarts itself
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: python tests/restart_check.py "dist/${{ matrix.binary }}"
+
       # Artifact paths are measured from the repository root, not from the
       # working directory, so the located folder is prefixed here.
       # A real installer: Start Menu entry, an uninstall entry, and a fixed

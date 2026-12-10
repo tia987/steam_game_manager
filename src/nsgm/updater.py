@@ -209,6 +209,92 @@ def apply(url: str, progress=None) -> dict:
     return {"replaced": str(target), "restart": True}
 
 
+# --------------------------------------------------------------------------
+# starting again, as the new version
+# --------------------------------------------------------------------------
+#
+# After ``apply`` the new program sits at the path this one was started from,
+# so starting that path again runs it. The new copy is told to wait for this
+# one to be gone (``--after-pid``) before it does anything: no two windows
+# at once, and the old file, renamed aside, can be deleted as it starts.
+
+# Options that belong to this run only: a starter to follow, a one-off job.
+ONE_SHOT = ("--parent-pid", "--after-pid", "--relaunch-store", "--steam-refresh",
+            "--steam-background", "--quit-store")
+TAKES_VALUE = ("--parent-pid", "--after-pid")
+
+
+def restart_arguments(argv) -> list:
+    """This run's options for the next one: the same, less the one-shot ones."""
+    out, skip = [], False
+    for arg in argv:
+        if skip:
+            skip = False
+            continue
+        name = arg.split("=", 1)[0]
+        if name in ONE_SHOT:
+            skip = name in TAKES_VALUE and "=" not in arg
+            continue
+        out.append(arg)
+    return out
+
+
+def restart_command(argv=None, pid=None) -> list:
+    """The command that starts this program again: [program, arguments...]."""
+    import os
+
+    args = restart_arguments(list(sys.argv[1:] if argv is None else argv))
+    args.append(f"--after-pid={pid or os.getpid()}")
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, "-m", "nsgm", *args]          # run from source
+
+
+def restart_environment(base=None) -> dict:
+    """The environment for the new copy.
+
+    A one-file PyInstaller program tells the programs it starts where it
+    unpacked itself (``_PYI_*``, ``_MEIPASS2`` before PyInstaller 6). A copy
+    of itself started with those would use the old version's folder, which
+    is deleted as the old version exits. PyInstaller 6.9 and later start
+    afresh when ``PYINSTALLER_RESET_ENVIRONMENT`` is set; the variables are
+    removed as well, for anything older.
+    """
+    import os
+
+    env = dict(os.environ if base is None else base)
+    for key in list(env):
+        if key.startswith("_PYI_") or key == "_MEIPASS2":
+            env.pop(key)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def relaunch() -> int:
+    """Start this program again as a process of its own; its process id.
+
+    The caller then closes this one; the new copy waits for that.
+    """
+    import os
+    import subprocess
+
+    command = restart_command()
+    if getattr(sys, "frozen", False) and not os.path.exists(command[0]):
+        raise UpdateError(f"Cannot find {command[0]} to start again.")
+    cwd = os.path.dirname(command[0]) if getattr(sys, "frozen", False) else os.getcwd()
+    options = dict(env=restart_environment(), cwd=cwd, close_fds=True,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.name == "nt":
+        group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+        breakaway = 0x01000000      # CREATE_BREAKAWAY_FROM_JOB: outlive a job this one is in
+        try:
+            return subprocess.Popen(command, creationflags=group | breakaway, **options).pid
+        except OSError:
+            # The job, if any, does not allow leaving it; inside it is fine.
+            return subprocess.Popen(command, creationflags=group, **options).pid
+    return subprocess.Popen(command, start_new_session=True, **options).pid
+
+
 def check(current_version: str, repo: str = REPO, timeout: int = 15) -> dict:
     """Ask GitHub what the newest release is.
 

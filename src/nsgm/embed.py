@@ -93,6 +93,18 @@ if IS_WINDOWS:
     # -- driving a held installer from a controller ---------------------------
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _GetCurrentThreadId = _kernel32.GetCurrentThreadId
+    _PostMessageW = _bind("PostMessageW", [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                           wintypes.LPARAM], wintypes.BOOL)
+    _AttachConsole = _kernel32.AttachConsole
+    _AttachConsole.argtypes = [wintypes.DWORD]
+    _AttachConsole.restype = wintypes.BOOL
+    _FreeConsole = _kernel32.FreeConsole
+    _FreeConsole.restype = wintypes.BOOL
+    _GetConsoleTitleW = _kernel32.GetConsoleTitleW
+    _GetConsoleTitleW.argtypes = [wintypes.LPWSTR, wintypes.DWORD]
+    _GetConsoleTitleW.restype = wintypes.DWORD
+    _GetConsoleWindow = _kernel32.GetConsoleWindow
+    _GetConsoleWindow.restype = wintypes.HWND
     _GetCurrentThreadId.argtypes = []
     _GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -184,6 +196,8 @@ REMOTE_KEYS = {
 }
 EXTENDED_KEYS = {VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN}
 GA_PARENT = 1
+GA_ROOTOWNER = 3
+WM_CLOSE = 0x0010
 ERROR_ACCESS_DENIED = 5
 
 FRAME = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
@@ -633,6 +647,52 @@ def keep_in_front(every: float = 2.0, stop=None) -> None:
 # while a store install runs, and a little after
 # --------------------------------------------------------------------------
 
+# Windows Terminal, when it hosts consoles (Windows 11's default on newer
+# installs): the console a program opens shows up as a window of
+# WindowsTerminal.exe, which is no program of the installer's. The console's
+# own window is then a hidden stand-in, which the terminal makes itself the
+# owner of.
+TERMINAL_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
+_CONSOLE_LOCK = threading.Lock()
+
+
+def console_title(pid: int) -> str:
+    """The title of the console program ``pid`` runs in, or "".
+
+    Read by attaching to its console for a moment. Only an app without a
+    console of its own can do that, which the windowed app is.
+    """
+    if not IS_WINDOWS or not pid:
+        return ""
+    with _CONSOLE_LOCK:
+        if _GetConsoleWindow():
+            return ""                        # started from a terminal: leave it be
+        if not _AttachConsole(int(pid)):
+            return ""
+        try:
+            buffer = ctypes.create_unicode_buffer(1024)
+            length = _GetConsoleTitleW(buffer, 1024)
+            return buffer.value[:length] if length else ""
+        finally:
+            _FreeConsole()
+
+
+def _plain_title(title: str) -> str:
+    """A terminal's title without the "Administrator: " it adds."""
+    return re.sub(r"^\s*administrator:\s*", "", title or "", flags=re.I).strip().lower()
+
+
+def terminal_of(console: int) -> int:
+    """The Windows Terminal window showing the console whose window is ``console``; 0 if none."""
+    if not IS_WINDOWS or not console:
+        return 0
+    for candidate in (_GetWindow(console, GW_OWNER), _GetAncestor(console, GA_ROOTOWNER)):
+        candidate = int(candidate or 0)
+        if candidate and candidate != console and _class(candidate) == TERMINAL_CLASS:
+            return candidate
+    return 0
+
+
 # A browser page an installer opened: repacks send their bit.ly link, which
 # shows a Bitly preview and then forwards to the repacker's site.
 INSTALLER_PAGE = re.compile(r"(?i)\bbit\.?ly\b|fitgirl")
@@ -667,6 +727,8 @@ class Tidy:
         self.store_in_front = store_in_front
         self.stopped_at = 0.0
         self.hidden: dict[int, float] = {}
+        self.terminals: set = set()          # Windows Terminal windows hidden for the install
+        self.titled: dict[int, tuple] = {}   # console pid -> (when read, its title)
         self.closed: set = set()
         self.before: dict[int, str] = {}
         self.notes: list[str] = []
@@ -688,6 +750,12 @@ class Tidy:
             except Exception:
                 pass
             time.sleep(self.EVERY)
+        # A terminal window keeps a script that failed on screen ("[process
+        # exited with code 1]"); hidden, it would stay forever. The install
+        # is over, so it is closed.
+        for hwnd in self.terminals:
+            if _IsWindow(hwnd) and not _IsWindowVisible(hwnd):
+                _PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
     def _name(self, pid: int, names: dict) -> str:
         if pid not in names:
@@ -695,17 +763,56 @@ class Tidy:
             names.update({p: n for p, (_parent, n) in winproc._snapshot().items()})
         return names.get(pid, "")
 
+    def _terminals(self, live: set, windows: list) -> None:
+        """Hide the Windows Terminal windows that show the installer's consoles.
+
+        Linked by ownership (the terminal owns the console's stand-in
+        window) or, failing that, by title: a terminal window that opened
+        since the install began, titled like one of its consoles.
+        """
+        consoles = [h for h in windows if _pid(h) in live and _class(h) in CONSOLE_CLASSES]
+        if not consoles:
+            return
+        titles = None
+        for hwnd in windows:
+            if (_class(hwnd) != TERMINAL_CLASS or hwnd in self.hidden or hwnd in self.before
+                    or not _IsWindowVisible(hwnd)):
+                continue
+            linked = any(terminal_of(c) == hwnd for c in consoles)
+            if not linked:
+                if titles is None:
+                    now = time.time()
+                    for console in consoles:
+                        pid = _pid(console)
+                        if now - self.titled.get(pid, (0.0, ""))[0] > 1.0:
+                            self.titled[pid] = (now, _plain_title(console_title(pid)))
+                    titles = {t for _when, t in (self.titled.get(_pid(c), (0, "")) for c in consoles) if t}
+                linked = _plain_title(_text(hwnd)) in titles
+            if linked:
+                was_in_front = int(_GetForegroundWindow() or 0) == hwnd
+                _ShowWindow(hwnd, SW_HIDE)
+                self.hidden[hwnd] = time.time()
+                self.terminals.add(hwnd)
+                self.notes.append(f"Hid the terminal window the installer's script ran in "
+                                  f"“{_text(hwnd)}”.")
+                if was_in_front and self.store_in_front and find_host():
+                    take_foreground(tries=1)
+
     def _tick(self, names: dict) -> None:
         live = self.tree.pids() if not self.stopped_at else set()
         host = find_host()
-        for hwnd in _top_level_windows():
+        windows = _top_level_windows()
+        if live:
+            self._terminals(live, windows)
+        for hwnd in windows:
             if not _IsWindowVisible(hwnd):
                 continue
             pid = _pid(hwnd)
             if pid in live and _class(hwnd) in CONSOLE_CLASSES and hwnd not in self.hidden:
                 _ShowWindow(hwnd, SW_HIDE)
                 self.hidden[hwnd] = time.time()
-                self.notes.append(f"Hid the installer's command window “{_text(hwnd)}”.")
+                if _text(hwnd):
+                    self.notes.append(f"Hid the installer's command window “{_text(hwnd)}”.")
                 continue
             title = _text(hwnd)
             if (INSTALLER_PAGE.search(title) and (hwnd, title) not in self.closed

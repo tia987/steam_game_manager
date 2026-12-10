@@ -828,13 +828,20 @@ class Tidy:
                 self.closed.add((hwnd, title))
                 if self._close_tab(hwnd, host):
                     self.notes.append(f"Closed the page the installer opened: “{title}”.")
-        # A console that has been waiting a long time may want a key.
+        # Hidden stays hidden: Windows Terminal shows its window again as the
+        # console it hosts changes. But a console that has been waiting a
+        # long time may want a key, so after a while it is let be.
         for hwnd, when in list(self.hidden.items()):
             if not _IsWindow(hwnd):
                 self.hidden.pop(hwnd)
-            elif time.time() - when > self.CONSOLE_PATIENCE and when > 0:
+            elif when > 0 and time.time() - when > self.CONSOLE_PATIENCE:
                 _ShowWindow(hwnd, SW_SHOWNA)
                 self.hidden[hwnd] = -1.0
+            elif when > 0 and _IsWindowVisible(hwnd):
+                was_in_front = int(_GetForegroundWindow() or 0) == hwnd
+                _ShowWindow(hwnd, SW_HIDE)
+                if was_in_front and self.store_in_front and host:
+                    take_foreground(tries=1)
         if host and self.store_in_front:
             front = int(_GetForegroundWindow() or 0)
             if front and front != host and not _IsChild(host, front):

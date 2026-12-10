@@ -15,6 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from nsgm import embed, winproc  # noqa: E402
 
+# The app is a windowed program, without a console of its own, which is what
+# lets it look into an installer's console; so is this check from here on.
+# (Its output goes to a pipe, which stays.)
+import ctypes  # noqa: E402
+ctypes.windll.kernel32.FreeConsole()
+
 work = Path(sys.argv[1]).resolve()
 work.mkdir(parents=True, exist_ok=True)
 marker = work / "tab-closed.txt"

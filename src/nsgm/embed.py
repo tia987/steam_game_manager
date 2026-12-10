@@ -656,23 +656,25 @@ TERMINAL_CLASS = "CASCADIA_HOSTING_WINDOW_CLASS"
 _CONSOLE_LOCK = threading.Lock()
 
 
-def console_title(pid: int) -> str:
-    """The title of the console program ``pid`` runs in, or "".
+def console_info(pid: int) -> tuple[str, int]:
+    """The title and window of the console program ``pid`` runs in; ("", 0) if none.
 
-    Read by attaching to its console for a moment. Only an app without a
-    console of its own can do that, which the windowed app is.
+    Read by attaching to its console for a moment, which works whoever
+    shows that console: the classic console window, or Windows Terminal
+    through its stand-in window. Only an app without a console of its own
+    can attach; the windowed app has none.
     """
     if not IS_WINDOWS or not pid:
-        return ""
+        return "", 0
     with _CONSOLE_LOCK:
         if _GetConsoleWindow():
-            return ""                        # started from a terminal: leave it be
+            return "", 0                     # started from a terminal: leave it be
         if not _AttachConsole(int(pid)):
-            return ""
+            return "", 0
         try:
             buffer = ctypes.create_unicode_buffer(1024)
             length = _GetConsoleTitleW(buffer, 1024)
-            return buffer.value[:length] if length else ""
+            return (buffer.value[:length] if length else ""), int(_GetConsoleWindow() or 0)
         finally:
             _FreeConsole()
 
@@ -728,7 +730,7 @@ class Tidy:
         self.stopped_at = 0.0
         self.hidden: dict[int, float] = {}
         self.terminals: set = set()          # Windows Terminal windows hidden for the install
-        self.titled: dict[int, tuple] = {}   # console pid -> (when read, its title)
+        self.consoles: dict[int, tuple] = {}  # pid -> (when read, (console title, console window))
         self.closed: set = set()
         self.before: dict[int, str] = {}
         self.notes: list[str] = []
@@ -764,34 +766,39 @@ class Tidy:
         return names.get(pid, "")
 
     def _terminals(self, live: set, windows: list) -> None:
-        """Hide the Windows Terminal windows that show the installer's consoles.
+        """Hide the consoles the installer's scripts run in, whoever shows them.
 
-        Linked by ownership (the terminal owns the console's stand-in
-        window) or, failing that, by title: a terminal window that opened
-        since the install began, titled like one of its consoles.
+        A console shown by Windows Terminal is a window of WindowsTerminal.exe
+        (and a stand-in window of its OpenConsole.exe): no program of the
+        installer's. So the installer's own programs are asked, by attaching
+        to their consoles for a moment, which console window they have; the
+        terminal is the owner of that window. A terminal window that opened
+        since the install began and carries the same title counts as well.
         """
-        consoles = [h for h in windows if _pid(h) in live and _class(h) in CONSOLE_CLASSES]
-        if not consoles:
-            return
-        titles = None
+        now = time.time()
+        for pid in live:
+            when, _info = self.consoles.get(pid, (0.0, ("", 0)))
+            if now - when > 1.0:
+                self.consoles[pid] = (now, console_info(pid))
+        stand_ins, titles = set(), set()
+        for pid in live:
+            title, window = self.consoles.get(pid, (0.0, ("", 0)))[1]
+            if window:
+                stand_ins.add(window)
+            if title:
+                titles.add(_plain_title(title))
+        for window in stand_ins:
+            if _IsWindow(window) and _IsWindowVisible(window) and window not in self.hidden:
+                _ShowWindow(window, SW_HIDE)
+                self.hidden[window] = now
         for hwnd in windows:
             if (_class(hwnd) != TERMINAL_CLASS or hwnd in self.hidden or hwnd in self.before
                     or not _IsWindowVisible(hwnd)):
                 continue
-            linked = any(terminal_of(c) == hwnd for c in consoles)
-            if not linked:
-                if titles is None:
-                    now = time.time()
-                    for console in consoles:
-                        pid = _pid(console)
-                        if now - self.titled.get(pid, (0.0, ""))[0] > 1.0:
-                            self.titled[pid] = (now, _plain_title(console_title(pid)))
-                    titles = {t for _when, t in (self.titled.get(_pid(c), (0, "")) for c in consoles) if t}
-                linked = _plain_title(_text(hwnd)) in titles
-            if linked:
+            if any(terminal_of(w) == hwnd for w in stand_ins) or _plain_title(_text(hwnd)) in titles:
                 was_in_front = int(_GetForegroundWindow() or 0) == hwnd
                 _ShowWindow(hwnd, SW_HIDE)
-                self.hidden[hwnd] = time.time()
+                self.hidden[hwnd] = now
                 self.terminals.add(hwnd)
                 self.notes.append(f"Hid the terminal window the installer's script ran in "
                                   f"“{_text(hwnd)}”.")

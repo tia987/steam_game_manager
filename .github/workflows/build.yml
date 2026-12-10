@@ -7,7 +7,8 @@ name: Build
 on:
   push:
     tags: ["v*"]
-    branches: [main, store, "store-*"]
+    # main, and branches made to try changes first (store-something).
+    branches: [main, "store-*"]
   pull_request:
   workflow_dispatch:
 

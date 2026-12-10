@@ -174,6 +174,168 @@ def start_stream_watch() -> None:
                       lambda: str(library.load_settings().get("sunshine_log") or ""))
 
 
+# --------------------------------------------------------------------------
+# wishlist
+# --------------------------------------------------------------------------
+#
+# Two kinds of wish, shown the same way: games on the Steam wishlist of the
+# Steam account on this PC (read from Steam's public API, so the profile's
+# "Game details" must be public), and games wished for here, with the heart
+# on a game's page. Both are matched to catalogue games by title, edition
+# words aside, so "Some Game Deluxe Edition" in a catalogue is the "Some
+# Game" on the wishlist. A wished game that turns up later is announced.
+
+WISHLIST_EVERY = 6 * 3600          # seconds between automatic checks of the Steam wishlist
+_WISH_LOCK = threading.Lock()
+_WISH_CHANGED = [0.0]              # when a check last changed the list; the page reloads on it
+
+
+def _wishlist_path() -> Path:
+    return library.config_dir() / "store-wishlist.json"
+
+
+def load_wishlist() -> dict:
+    data = _read_json(_wishlist_path(), {})
+    data.setdefault("items", [])
+    return data
+
+
+def wishlist_enabled(settings: dict | None = None) -> bool:
+    settings = settings if settings is not None else library.load_settings()
+    return settings.get("store_wishlist", True) is not False
+
+
+def sync_wishlist(force: bool = False) -> dict:
+    """Read the Steam wishlist again when it is due (or ``force``). The saved result."""
+    from . import steamstore
+    settings = library.load_settings()
+    if not wishlist_enabled(settings):
+        return load_wishlist()
+    with _WISH_LOCK:
+        data = load_wishlist()
+        if not force and time.time() - float(data.get("checked") or 0) < WISHLIST_EVERY:
+            return data
+        user = _steam_user(settings)
+        data["checked"] = time.time()
+        if user is None:
+            data["error"] = "No Steam account was found on this PC."
+        else:
+            data["account"] = user.name
+            data["steamid"] = str(user.id64)
+            try:
+                items = steamstore.wishlist(user.id64)
+            except steamstore.SteamStoreError as exc:
+                data["error"] = str(exc)
+            else:
+                # Names that could not be read this time keep the last ones known.
+                known = {i.get("appid"): i.get("name", "") for i in data.get("items", [])}
+                for item in items:
+                    item["name"] = item["name"] or known.get(item["appid"], "")
+                if items != data.get("items"):
+                    _WISH_CHANGED[0] = time.time()
+                data["items"] = items
+                data["error"] = ""
+                data["synced"] = time.time()
+        try:
+            _write_json(_wishlist_path(), data)
+        except OSError:
+            pass
+        return data
+
+
+def sync_wishlist_soon() -> None:
+    """Check the Steam wishlist in the background if it is due."""
+    if wishlist_enabled():
+        threading.Thread(target=sync_wishlist, daemon=True, name="nsgm-wishlist").start()
+
+
+def _wanted() -> dict:
+    """base_key -> {"from": "steam"|"here", "appid", "name"} for every wish."""
+    from . import steamstore
+    wanted: dict[str, dict] = {}
+    for wish in load_state().get("wishes", []):
+        key = steamstore.base_key(wish.get("name", ""))
+        if key:
+            wanted[key] = {"from": "here", "appid": 0, "name": wish.get("name", "")}
+    if wishlist_enabled():
+        for item in load_wishlist().get("items", []):
+            key = steamstore.base_key(item.get("name", ""))
+            if key:
+                wanted[key] = {"from": "steam", "appid": item.get("appid", 0), "name": item["name"]}
+    return wanted
+
+
+def toggle_wish(gid: str) -> dict:
+    """Wish for a catalogue game here, or stop wishing. Steam's wishlist is never changed."""
+    from . import steamstore
+    game = find_game(gid)
+    if not game:
+        raise StoreError("That game is not in any catalogue.")
+    key = steamstore.base_key(game["name"])
+    result = {"wished": False}
+
+    def change(state: dict) -> None:
+        wishes = state.setdefault("wishes", [])
+        kept = [w for w in wishes if steamstore.base_key(w.get("name", "")) != key]
+        if len(kept) == len(wishes):
+            kept.append({"name": game["name"], "added": time.time()})
+            result["wished"] = True
+        state["wishes"] = kept
+        # A game wished for by hand is not news when it is already here.
+        seen = set(state.get("wish_seen", []))
+        seen.add(gid)
+        state["wish_seen"] = sorted(seen)
+
+    _change_state(change)
+    return result
+
+
+def wishlist_summary(games: list[dict]) -> dict:
+    """What Settings says about the wishlist, given the overview's marked games."""
+    data = load_wishlist()
+    here = {g.get("wish_key") for g in games if g.get("wish") == "steam"}
+    from . import steamstore
+    missing = [i["name"] for i in data.get("items", [])
+               if i.get("name") and steamstore.base_key(i["name"]) not in here]
+    return {"enabled": wishlist_enabled(), "account": data.get("account", ""),
+            "count": len(data.get("items", [])), "available": len(here),
+            "missing": missing[:40], "missing_count": len(missing),
+            "synced": data.get("synced", 0), "checked": data.get("checked", 0),
+            "error": data.get("error", ""),
+            "wished_here": len(load_state().get("wishes", []))}
+
+
+def _mark_wishes(games: list[dict]) -> list[str]:
+    """Mark wished games; the names of those that are new since last time."""
+    from . import steamstore
+    wanted = _wanted()
+    if not wanted:
+        return []
+    state = load_state()
+    seen = set(state.get("wish_seen", []))
+    first_time = "wish_seen" not in state
+    fresh = []
+    for game in games:
+        for key in steamstore.keys_for(game["name"]):
+            wish = wanted.get(key)
+            if wish:
+                game["wish"] = wish["from"]
+                game["wish_key"] = key
+                if wish["appid"]:
+                    game["steam_appid"] = wish["appid"]
+                if game["id"] not in seen:
+                    fresh.append(game)
+                break
+    if fresh:
+        def change(state: dict) -> None:
+            state["wish_seen"] = sorted(set(state.get("wish_seen", [])) | {g["id"] for g in fresh})
+        _change_state(change)
+    # The first match after turning this on is everything at once: not news.
+    if first_time:
+        return []
+    return [g["name"] for g in fresh][:8]
+
+
 class StoreError(RuntimeError):
     pass
 
@@ -861,6 +1023,45 @@ def detail_art(gid: str) -> dict:
     return art
 
 
+STALL_CHOICES = (0, 5, 10, 20, 30)
+
+
+def stall_minutes(settings: dict | None = None) -> int:
+    """Minutes without progress before an install counts as stuck; 0 never."""
+    settings = settings if settings is not None else library.load_settings()
+    try:
+        value = int(settings.get("store_stall_minutes", 10))
+    except (TypeError, ValueError):
+        value = 10
+    return value if value in STALL_CHOICES else 10
+
+
+def game_more(gid: str) -> dict:
+    """More for a game's page from its Steam store page: pictures, reviews, requirements.
+
+    Fetched when the page is opened, kept in a small cache in memory only.
+    A game on the Steam wishlist is known by its app id; any other is looked
+    up by title, and shows nothing extra unless Steam has a clear match.
+    """
+    from . import steamstore
+    game = find_game(gid)
+    if not game:
+        raise StoreError("That game is not in any catalogue.")
+    if library.load_settings().get("store_steam_details", True) is False:
+        return {"off": True}
+    appid = int(game.get("steam_appid") or 0)
+    if not appid:
+        wanted = _wanted()
+        for key in steamstore.keys_for(game["name"]):
+            if wanted.get(key, {}).get("appid"):
+                appid = int(wanted[key]["appid"])
+                break
+    try:
+        return steamstore.page_for(game["name"], appid)
+    except steamstore.SteamStoreError as exc:
+        return {"error": str(exc)}
+
+
 # --------------------------------------------------------------------------
 # installing
 # --------------------------------------------------------------------------
@@ -883,6 +1084,7 @@ class StoreJob:
     target: str = ""              # a library folder chosen for this one game, or "" for automatic
     extras: bool = False          # let the installer run DirectX, Visual C++ and other extras
     verify: bool = False          # check the installed files against the release's checksums
+    ram_limit: bool = False       # tick the installer's own RAM limit from the start
     cancel: bool = False
 
     def to_json(self) -> dict:
@@ -983,7 +1185,7 @@ def change_library(action: str, path: str) -> dict:
 
 
 def install(gid: str, target: str = "", extras: bool | None = None,
-            verify: bool | None = None) -> StoreJob:
+            verify: bool | None = None, ram_limit: bool = False) -> StoreJob:
     """Download and install one game, in the background.
 
     ``target`` is one of the library folders, chosen for this game alone;
@@ -1010,7 +1212,7 @@ def install(gid: str, target: str = "", extras: bool | None = None,
         previous = JOBS.get(gid)
         job = StoreJob(id=gid, name=game["name"], started=time.time(),
                        target=target or (previous.target if previous else ""),
-                       extras=extras, verify=verify)
+                       extras=extras, verify=verify, ram_limit=bool(ram_limit))
         JOBS[gid] = job
     threading.Thread(target=_run_job, args=(job, game), daemon=True).start()
     return job
@@ -1033,7 +1235,7 @@ def retry(gid: str) -> StoreJob:
         autoinstall.QUEUE.retry(job.task)
         return job
     if job:
-        return install(gid, extras=job.extras, verify=job.verify)
+        return install(gid, extras=job.extras, verify=job.verify, ram_limit=job.ram_limit)
     return install(gid)
 
 
@@ -1164,7 +1366,10 @@ def _install_and_record(job: StoreJob, game: dict, settings: dict, folder: Path,
                                  # clicks; the store checks the files itself instead.
                                  skip_redists=not job.extras, skip_checkers=True,
                                  # Its last page's boxes (launch, website) are never wanted.
-                                 skip_finish=True)
+                                 skip_finish=True,
+                                 # Stuck that long: stopped, and tried once more with the
+                                 # installer's own RAM limit ticked.
+                                 stall_minutes=stall_minutes(settings), ram_limit=job.ram_limit)
     job.task = task.id
     task = _follow(job, task.id)
     checked = _check_files(job, task.target_dir) if job.verify else None
@@ -2566,6 +2771,9 @@ def store_settings(settings: dict | None = None) -> dict:
         "sort": settings.get("store_sort", "newest"),
         "disconnect": disconnect_choice(settings),
         "mute_installers": settings.get("mute_installers", True) is not False,
+        "wishlist": settings.get("store_wishlist", True) is not False,
+        "stall": stall_minutes(settings),
+        "steam_details": settings.get("store_steam_details", True) is not False,
         "no_desktop_shortcuts": settings.get("no_desktop_shortcuts", True) is not False,
         "run_as_admin": bool(settings.get("run_as_admin")),
         "admin_skipped": ADMIN_SKIPPED,
@@ -2604,6 +2812,19 @@ def save_store_settings(payload: dict) -> dict:
             patch[flag] = bool(payload[flag])
     if "mute_installers" in payload:
         patch["mute_installers"] = bool(payload["mute_installers"])
+    if "wishlist" in payload:
+        patch["store_wishlist"] = bool(payload["wishlist"])
+    if "stall" in payload:
+        try:
+            minutes = int(payload["stall"])
+        except (TypeError, ValueError):
+            minutes = 10
+        patch["store_stall_minutes"] = minutes if minutes in STALL_CHOICES else 10
+    if "steam_details" in payload:
+        patch["store_steam_details"] = bool(payload["steam_details"])
+        if not patch["store_steam_details"]:
+            from . import steamstore
+            steamstore.PAGES.clear()
     if "ask_drive" in payload:
         patch["store_ask_drive"] = bool(payload["ask_drive"])
     if "keep_downloads" in payload:
@@ -2649,6 +2870,8 @@ def overview(force: bool = False) -> dict:
             games.append(item)
             tags.update(game.get("tags") or [])
     games.sort(key=lambda g: g["name"].lower())
+    wish_new = _mark_wishes(games)
+    sync_wishlist_soon()
     state = load_state()
     return {
         "catalogues": [{k: v for k, v in c.items() if k != "games"} | {"count": len(c["games"])}
@@ -2666,6 +2889,8 @@ def overview(force: bool = False) -> dict:
         "sunshine_command": sunshine_command(),
         "sunshine_quit_command": sunshine_quit_command(),
         "platform": platform.system(),
+        "wishlist": wishlist_summary(games),
+        "wish_new": wish_new,
         **status(),
     }
 
@@ -2690,6 +2915,7 @@ def status() -> dict:
         "sync": site_progress(),
         "stream_watch": _stream_watch(),
         "input": _input_details(),
+        "wishlist_changed": _WISH_CHANGED[0],
     }
 
 

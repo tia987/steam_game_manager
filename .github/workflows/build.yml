@@ -7,7 +7,7 @@ name: Build
 on:
   push:
     tags: ["v*"]
-    branches: [main, store]
+    branches: [main, store, "store-*"]
   pull_request:
   workflow_dispatch:
 
@@ -249,6 +249,19 @@ jobs:
           python tests\windows\quiet_extras_check.py tests\windows\out\quiet-extras-test.exe "$env:RUNNER_TEMP\quiet-test"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests\windows\tidy_check.py "$env:RUNNER_TEMP\tidy-test"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # An install that hangs unless its RAM limit box is ticked: the store
+      # must notice, stop it, and finish it with the box ticked.
+      - name: Check a stuck install is retried with the RAM limit
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc /Q tests\windows\stuck-retry.iss
+          if ($LASTEXITCODE -ne 0) { Write-Error "could not build the test installer"; exit 1 }
+          python tests\windows\stuck_retry_check.py tests\windows\out\stuck-retry-test.exe "$env:RUNNER_TEMP\stuck-test"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The store's behaviour is covered by offline tests with local fake

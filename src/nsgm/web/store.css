@@ -598,7 +598,11 @@ body[data-input="mouse"] .hints { visibility: hidden; }
 
 /* a game's page */
 .sheet--detail { background: var(--ink); backdrop-filter: none; z-index: 15; }
-.detail { position: relative; height: 100%; overflow: hidden; display: grid; grid-template-rows: 1fr; }
+/* The first screen of a game's page is as it always was; the Steam store
+   details, when there are any, sit below it and the page scrolls to them. */
+.detail { position: relative; height: 100%; overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
+.detail::-webkit-scrollbar { display: none; }
+.detail__first { position: relative; min-height: 100%; display: grid; grid-template-rows: 1fr; }
 .detail__hero {
   position: absolute; inset: 0 0 40% 0;
   background-size: cover; background-position: center 30%;
@@ -782,3 +786,61 @@ body[data-input="mouse"] .hints { visibility: hidden; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* ------------------------------------------------------------ a game's Steam store page */
+.more { padding: 0 var(--pad-x) 4.5rem; max-width: 82rem; animation: rise 220ms ease-out; }
+.more__facts { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0 0 1.6rem; }
+.fact {
+  padding: 0.4rem 0.8rem; border-radius: 999px; background: var(--shelf);
+  color: var(--dim); font-size: 0.9rem; font-weight: 500;
+}
+.fact--good { color: var(--ready); }
+.fact--mixed { color: var(--attention); }
+.fact--bad { color: var(--warn); }
+.fact--pad { color: var(--paper); box-shadow: inset 0 0 0 0.08rem var(--rule); }
+.more__title { margin: 2rem 0 0.8rem; color: var(--dimmer); font-weight: 700; font-size: 0.8rem;
+  letter-spacing: 0.08em; text-transform: uppercase; }
+.shots { display: flex; gap: 0.8rem; overflow-x: auto; padding: 0.5rem 0.3rem 0.8rem; scrollbar-width: none; }
+.shots::-webkit-scrollbar { display: none; }
+.shot {
+  position: relative; flex: none; width: 17rem; aspect-ratio: 16 / 9; padding: 0; border: 0;
+  border-radius: var(--radius); overflow: hidden; background: var(--shelf-high); cursor: pointer;
+  transition: transform 140ms ease;
+}
+.shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.shot--movie::after {
+  content: "\25B6"; position: absolute; inset: 0; display: grid; place-items: center;
+  font-size: 2.4rem; color: #fff; background: rgba(0, 0, 0, 0.35); text-shadow: 0 0.2rem 1rem #000;
+}
+.shot:focus-visible, body[data-input="pad"] .shot:focus { box-shadow: var(--focus); transform: scale(1.04); }
+.more__about, .more__req {
+  margin-top: 0.4rem; padding: 1rem 1.2rem; border-radius: var(--radius); background: var(--shelf);
+  outline: none;
+}
+.more__about p { margin: 0; max-width: 60rem; line-height: 1.55; color: var(--paper);
+  display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+.more__about.is-open p { -webkit-line-clamp: unset; }
+.more__about:focus-visible, body[data-input="pad"] .more__about:focus,
+.more__req:focus-visible, body[data-input="pad"] .more__req:focus { box-shadow: var(--focus); }
+.more__req { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; }
+.more__req h3 { margin: 0 0 0.5rem; font-size: 0.95rem; color: var(--dim); }
+.more__req ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.3rem; font-size: 0.9rem; }
+.more__source { margin: 1.6rem 0 0; color: var(--dimmer); font-size: 0.85rem; }
+
+/* a wished-for game */
+.tile__wish {
+  position: absolute; top: 0.5rem; left: 0.5rem; z-index: 1;
+  padding: 0.15rem 0.45rem; border-radius: 999px;
+  background: rgba(10, 8, 14, 0.75); color: #ff6b8b; font-size: 0.85rem;
+}
+.chip--wish { color: #ff8ea6; }
+.chip--wish.is-on { color: #ff8ea6; box-shadow: inset 0 0 0 0.09rem #ff8ea6; }
+.wish-missing { margin: 0.8rem 0 0; }
+
+/* a screenshot or trailer, full screen */
+.sheet--viewer { background: rgba(5, 4, 8, 0.96); z-index: 25; display: grid; place-items: center; }
+.viewer { width: 100vw; height: 100vh; display: grid; place-items: center; outline: none; }
+.viewer__image, .viewer__video { max-width: 94vw; max-height: 86vh; border-radius: var(--radius);
+  box-shadow: 0 2rem 5rem rgba(0, 0, 0, 0.7); }
+.viewer__hint { position: absolute; top: 1.6rem; left: 0; right: 0; margin: 0; text-align: center;
+  color: var(--dim); font-size: 1rem; font-weight: 600; letter-spacing: 0.04em; }

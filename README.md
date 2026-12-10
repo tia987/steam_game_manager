@@ -557,6 +557,45 @@ in the site's own order. Games without a date follow, A to Z. The first
 chip in the row switches between *Newest first* and *A to Z*, and is
 remembered.
 
+### Wishlist
+
+Settings → *Steam store* → **Use my Steam wishlist** (on by default)
+reads the wishlist of the Steam account on this PC through Steam's public
+API (`IWishlistService/GetWishlist`): no sign-in, no Web API key. Steam
+only shares a wishlist when the profile's **Privacy → Game details** is
+*Public*; a private one looks empty, and Settings says so. It is checked
+when the store opens, at most every six hours, or on **Check my wishlist
+now**, and the list (app ids and names, a few KB) is kept in
+`store-wishlist.json`.
+
+Wishlist games found in your catalogues get a ♥ on their cover and a
+**♥ Wishlist** chip in Discover that shows only them. Titles are matched
+the way a person would: case, punctuation, ™/® and apostrophes aside, and
+edition words ("Deluxe Edition", "GOTY", "Director's Cut") too, so *ELDEN
+RING: Deluxe Edition* in a catalogue is the *ELDEN RING* on the wishlist;
+but *Doom: The Dark Ages* is not a wished *Doom*. Settings lists the
+wished games not in any catalogue yet, and when one turns up later, the
+store says so when it opens. The heart button on a game's page wishes for
+it here as well, without a Steam wishlist (Steam's own list is never
+changed).
+
+### A game's page
+
+Below the first screen, a game's page shows what its Steam store page has:
+reviews, controller support, release date, developer, genres and modes,
+the trailer and screenshots (each opens full screen; left and right for
+the next, B to close), the description and the system requirements. A
+game on the Steam wishlist is known by its app id; any other is looked up
+by title and shows nothing extra unless Steam has a clear match.
+
+It is meant to cost nothing when unused: the details are fetched only
+when a page is opened, trimmed to a few KB, and kept in a small cache in
+memory (the last 48 pages); nothing is written to disk. Pictures and the
+trailer are loaded straight from Steam into the window, which runs in
+private mode, so its cache is in memory as well, and a trailer only plays
+when chosen and is unloaded when closed. Settings → *Steam store* turns it
+off.
+
 ### Controls
 
 | Xbox | PlayStation | Does |
@@ -582,7 +621,8 @@ controller, with the coloured shapes for a DualShock 4).
 Moonlight's virtual controller, an Xbox or PlayStation pad, and Steam
 Input all work. If Steam Input maps the controller to keys instead,
 arrows, Enter and Escape do the same jobs, and a mouse or keyboard works
-throughout.
+throughout. On the on-screen keyboard, Enter (Moonlight's, a phone's or a
+real one) means *Done*; the A / ✕ button types the selected key.
 
 ### Getting games into Steam while Steam is open
 
@@ -719,6 +759,32 @@ end of a setup keeps its sound, and anything still running when the
 install ends is unmuted again. Nothing else, and not the system volume,
 is touched. An interrupted download carries on where
 it stopped.
+
+### When an install gets stuck
+
+Some repacks' unpackers run out of memory on some PCs: the install hangs,
+or stops with an error such as *Unarc.dll returned an error code: -11*.
+FitGirl's installers have a box for it, **Limit installer to 2 GB of RAM
+usage**, and no command-line switch.
+
+So an install that makes no progress for the time set in Settings →
+*Installing* → **If an install gets stuck** (10 minutes by default; 5, 20,
+30 or never) is stopped and tried once more with that box ticked. "No
+progress" means nothing written to the game's folder or the installer's
+log, and its programs using less than a quarter of one processor core: an
+unpack writes files and keeps whole cores busy. An unpacker error in the
+installer's log starts the retry at once, unless it is about a file that
+cannot be opened or written, or a full disk, which a RAM limit would not
+fix.
+
+The retry shows the installer's own pages inside the store and goes
+through them by itself: it ticks the RAM limit, unticks the extras,
+presses *Next*, *Install* and *OK* once each page has settled, and closes
+the last page as usual. The only question it answers is whether to install
+into a folder that already exists. It is tried once, and only for repacks
+(Inno Setup with `.bin` data next to it). A game's page also has **Limit
+the installer's RAM** among its options, to install that way from the
+start.
 
 ### Many downloads at once
 

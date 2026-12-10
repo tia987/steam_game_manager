@@ -251,6 +251,31 @@ def _created(pid: int) -> int:
         _kernel32.CloseHandle(handle)
 
 
+def cpu_times(pids) -> dict[int, float]:
+    """Seconds of processor time each process has used so far (user + kernel).
+
+    Needs only the limited query right, so an installer running as
+    administrator can be read too.
+    """
+    out: dict[int, float] = {}
+    if not IS_WINDOWS:
+        return out
+    for pid in pids:
+        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if _kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                         ctypes.byref(kernel), ctypes.byref(user)):
+                ticks = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) + \
+                        ((user.dwHighDateTime << 32) | user.dwLowDateTime)
+                out[pid] = ticks / 1e7
+        finally:
+            _kernel32.CloseHandle(handle)
+    return out
+
+
 class ProcessTree:
     """A launched program and everything it starts, followed until all exit."""
 

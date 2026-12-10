@@ -235,12 +235,50 @@
           </div>
           <button class="toggle nav" id="optNoAdmin" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
+        <p class="label">If an install gets stuck</p>
+        <div class="segmented" id="optStall">
+          <button class="seg nav" type="button" data-value="5">5 min</button>
+          <button class="seg nav" type="button" data-value="10">10 min</button>
+          <button class="seg nav" type="button" data-value="20">20 min</button>
+          <button class="seg nav" type="button" data-value="30">30 min</button>
+          <button class="seg nav" type="button" data-value="0">Never</button>
+        </div>
+        <p class="line__sub">With no progress for that long (nothing written, the processor idle), the install
+          is stopped and tried once more with the repack's own RAM limit ticked ("Limit installer to 2 GB of
+          RAM usage"), which helps unpackers that run out of memory. An unpacker error does the same at once.</p>
         <div class="line">
           <div>
             <p class="line__title">Mute installers</p>
             <p class="line__sub">Silences the music some setup programs play while they install. The game itself is never muted.</p>
           </div>
           <button class="toggle nav" id="optMute" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+      </div>
+
+      <div class="group">
+        <h2 class="group__title">Steam store</h2>
+        <p class="group__lede">Uses Steam's public store data; nothing here needs you to sign in.</p>
+        <div class="line">
+          <div>
+            <p class="line__title">Use my Steam wishlist</p>
+            <p class="line__sub">Games on the wishlist of the Steam account on this PC get a heart, a Wishlist
+              shelf in Discover, and a note when one turns up in a catalogue. Steam only shares a wishlist when the
+              profile's Privacy → Game details is Public. The heart on a game's page wishes for it here too.</p>
+            <p class="line__sub" id="wishState"></p>
+          </div>
+          <button class="toggle nav" id="optWishlist" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+        <div class="line__buttons catalogue__tools">
+          <button class="btn btn--quiet nav" id="wishSync" type="button">Check my wishlist now</button>
+        </div>
+        <p class="line__sub wish-missing" id="wishMissing" hidden></p>
+        <div class="line">
+          <div>
+            <p class="line__title">Steam store details on game pages</p>
+            <p class="line__sub">Pictures, the trailer, reviews, controller support and system requirements.
+              Fetched when a page opens and kept in memory only: nothing is saved to disk.</p>
+          </div>
+          <button class="toggle nav" id="optSteamDetails" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
       </div>
 
@@ -297,7 +335,8 @@
 
 <!-- a game's page -------------------------------------------------------- -->
 <div class="sheet sheet--detail" id="detail" hidden>
-  <div class="detail">
+  <div class="detail" id="detailScroll">
+    <div class="detail__first">
     <div class="detail__hero" id="detailHero"></div>
     <div class="detail__body">
       <div class="detail__cover" id="detailCover"></div>
@@ -313,7 +352,19 @@
         <div class="detail__options" id="detailOptions" hidden></div>
       </div>
     </div>
+    </div>
+    <!-- from the game's Steam store page, filled in when the page opens -->
+    <section class="more" id="detailMore" hidden></section>
   </div>
+</div>
+
+<!-- a screenshot or the trailer, full screen ------------------------------ -->
+<div class="sheet sheet--viewer" id="viewer" hidden>
+  <div class="viewer nav" id="viewerStage" tabindex="0">
+    <img class="viewer__image" id="viewerImage" alt="" hidden>
+    <video class="viewer__video" id="viewerVideo" playsinline preload="none" hidden></video>
+  </div>
+  <p class="viewer__hint" id="viewerHint"></p>
 </div>
 
 <!-- on-screen keyboard ---------------------------------------------------- -->

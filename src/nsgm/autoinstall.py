@@ -158,6 +158,27 @@ def _record_install_notes(task: "Task", notes: list) -> None:
         pass
 
 
+def memory_failure(log_text: str) -> str:
+    """Why a repack's unpacker failed, if a RAM limit could help; "" otherwise.
+
+    Inno Setup logs the message boxes a silent install suppresses, so an
+    ISDone or Unarc error ("Unarc.dll returned an error code: -11") is in
+    its log. Files it cannot open (-6) or write (-7), or a full disk, are
+    not about memory, and a second attempt would only fail the same way.
+    """
+    text = log_text or ""
+    found = re.search(r"(?i)(unarc|isdone|freearc)[^\n]{0,80}?error code:?\s*(-?\d+)", text)
+    memory = re.search(r"(?i)not enough memory|out of memory|cannot allocate|decompression fail", text)
+    if not found and not memory:
+        return ""
+    code = int(found.group(2)) if found else 0
+    if code in (-6, -7) or re.search(r"(?i)can.?t (open|write)|cannot (open|write)|"
+                                     r"not enough (free )?(disk )?space|disk (is )?full", text):
+        return ""
+    return (f"The installer's unpacker stopped with error {code}." if code
+            else "The installer's unpacker ran out of memory.")
+
+
 def run_entries(log_text: str) -> list[str]:
     """What an Inno Setup installer ran after installing, from its own log.
 
@@ -181,6 +202,72 @@ def run_entries(log_text: str) -> list[str]:
     return [f"{e['file']} {e['params']}".strip() for e in entries if e["file"]]
 
 
+# A repack installer's own RAM limit: FitGirl's "Limit installer to 2 GB of
+# RAM usage". It has no command-line switch, so it is ticked on its page.
+RAM_LIMIT = re.compile(r"(?i)\blimit\b.*\b(ram|memory)\b|\b(ram|memory)\b.*\blimit")
+
+
+class Stuck(RuntimeError):
+    """An installer that made no progress for its time limit; it has been stopped."""
+
+
+class StallWatch:
+    """Tells when an installer stops getting anywhere.
+
+    Every SAMPLE seconds three things are measured: how much is in the game's
+    folder, how long the installer's own log is, and how much processor time
+    its programs used. An unpack writes files and keeps whole cores busy; a
+    stuck installer does neither. Nothing growing and less than CPU_SHARE of
+    one core in use for ``minutes`` minutes: stuck.
+
+    Until ``armed`` (the retry's pages are still being pressed through) it
+    never counts.
+    """
+
+    SAMPLE = 15.0
+    CPU_SHARE = 0.25
+    GROWTH = 512 * 1024
+
+    def __init__(self, minutes: int, target: Path | None, log: str, armed: bool = True):
+        self.limit = max(0, int(minutes or 0)) * 60
+        self.target = target
+        self.log = log
+        self.armed = armed
+        self.sampled = 0.0
+        self.moved = time.time()
+        self.size = -1
+        self.log_size = -1
+        self.cpu: dict[int, float] = {}
+
+    def _sizes(self) -> tuple[int, int]:
+        size = installers.folder_size(self.target) if self.target and self.target.exists() else 0
+        try:
+            log_size = os.path.getsize(self.log) if self.log else 0
+        except OSError:
+            log_size = 0
+        return size, log_size
+
+    def stuck(self, pids, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        if not self.limit:
+            return False
+        if now - self.sampled < self.SAMPLE:
+            return self.armed and now - self.moved > self.limit
+        elapsed = now - self.sampled if self.sampled else self.SAMPLE
+        self.sampled = now
+        size, log_size = self._sizes()
+        cpu = winproc.cpu_times(pids)
+        used = sum(max(0.0, seconds - self.cpu.get(pid, 0.0)) for pid, seconds in cpu.items())
+        moved = (size > self.size + self.GROWTH or log_size != self.log_size
+                 or used > self.CPU_SHARE * elapsed)
+        if self.size >= 0 and size > self.size + self.GROWTH and not self.armed:
+            self.armed = True            # the retry's install has started
+        self.size, self.log_size, self.cpu = max(size, self.size), log_size, cpu
+        if moved or not self.armed:
+            self.moved = now
+        return self.armed and now - self.moved > self.limit
+
+
 class PageOptions:
     """Unticks what a store install never wants on the installer's own pages.
 
@@ -191,6 +278,7 @@ class PageOptions:
     """
 
     EVERY = 0.7
+    SETTLE = 1.2            # a page must look the same this long before it is moved on
 
     def __init__(self, queue: "Queue", task: "Task"):
         self.queue = queue
@@ -199,6 +287,37 @@ class PageOptions:
         self.pages: set = set()
         self.checked_at = 0.0
         self.no_desktop = _setting("no_desktop_shortcuts")
+        self.ram_ticked = False
+        self.page_seen: tuple = ()
+        self.page_since = 0.0
+        self.pressed: list[str] = []
+
+    def advance(self, tree) -> None:
+        """For the RAM-limited retry: press Next / Install / OK once a page has settled.
+
+        Called after ``check``, so a page's boxes are set before it is left.
+        The last page is never pressed: closing it is handled on its own.
+        """
+        if not self.task.auto_drive or not embed.IS_WINDOWS:
+            return
+        pids = tree.pids()
+        if embed.finished_page(pids):
+            return
+        try:
+            button, caption = embed.advance_button(pids)
+            look = (button, caption, tuple(o["label"] for o in embed.page_options(pids)))
+        except Exception:
+            return
+        if look != self.page_seen:
+            self.page_seen, self.page_since = look, time.time()
+            return
+        if not button or time.time() - self.page_since < self.SETTLE:
+            return
+        embed.press(button)
+        self.pressed.append(caption)
+        self.page_seen, self.page_since = (), time.time()
+        if caption in ("install", "yes") or caption.startswith("install"):
+            self.queue._note(self.task, f"Pressed “{caption.capitalize()}” in the installer.")
 
     def check(self, tree) -> None:
         if not embed.IS_WINDOWS or time.time() - self.checked_at < self.EVERY:
@@ -217,7 +336,17 @@ class PageOptions:
                 f"[{'x' if o['checked'] else ' '}] {o['label'] or '(no name)'}" for o in options))
         for option in options:
             key = (option["hwnd"], option["index"], option["label"])
-            if key in self.done or not option["checked"]:
+            if key in self.done:
+                continue
+            if self.task.ram_limit and RAM_LIMIT.search(option["label"] or ""):
+                self.done.add(key)
+                self.ram_ticked = True
+                if not option["checked"]:
+                    took = embed.set_option(option, True)
+                    self.queue._note(self.task, f"Ticked “{option['label']}”" if took else
+                                     f"Could not tick “{option['label']}”.")
+                continue
+            if not option["checked"]:
                 continue
             why = unwanted_option(option["label"], self.task, self.no_desktop)
             if not why:
@@ -317,6 +446,10 @@ class Task:
     skip_redists: bool = False      # stop DirectX/Visual C++/... setups the installer starts
     skip_checkers: bool = False     # stop file checkers that pop up after installing
     skip_finish: bool = False       # close the installer on its last page, ticked boxes unrun
+    stall_minutes: int = 0          # no progress this long counts as stuck (0: never)
+    ram_limit: bool = False         # tick the installer's own RAM limit ("Limit installer to 2 GB")
+    auto_drive: bool = False        # press through the installer's pages (the RAM-limited retry)
+    retried: bool = False
     installer_asks: bool = False   # classic install with no folder: its screens choose
     notes: list = field(default_factory=list)
     warning: str = ""
@@ -461,7 +594,7 @@ class Queue:
             mode: str = "", ssd: str = "", size: int = 0, auto: bool = False,
             origin: str = "manual", installer_asks: bool = False,
             skip_redists: bool = False, skip_checkers: bool = False,
-            skip_finish: bool = False) -> Task:
+            skip_finish: bool = False, stall_minutes: int = 0, ram_limit: bool = False) -> Task:
         source = str(Path(path).expanduser())
         with self.lock:
             for task in self.tasks:
@@ -481,6 +614,8 @@ class Queue:
                     task.installer_asks, task.auto = installer_asks, False
                     task.skip_redists, task.skip_checkers = skip_redists, skip_checkers
                     task.skip_finish = skip_finish
+                    task.stall_minutes, task.ram_limit = int(stall_minutes or 0), ram_limit
+                    task.auto_drive, task.retried = ram_limit, False
                     task.status, task.action, task.warning = "queued", "", ""
                     task.message = "Waiting its turn" if self.current else "Starting"
                     self.save()
@@ -493,7 +628,8 @@ class Queue:
                         mode=mode, auto=auto, origin=origin, ssd_override=ssd,
                         size_override=int(size or 0), installer_asks=installer_asks,
                         skip_redists=skip_redists, skip_checkers=skip_checkers,
-                        skip_finish=skip_finish,
+                        skip_finish=skip_finish, stall_minutes=int(stall_minutes or 0),
+                        ram_limit=ram_limit, auto_drive=ram_limit,
                         created=time.time())
             task.message = "Waiting its turn" if self.current else "Starting"
             self.tasks.append(task)
@@ -727,7 +863,7 @@ class Queue:
             elif info["kind"] in ("installer", "pkg"):
                 if info["kind"] == "pkg" and sys.platform != "darwin":
                     raise RuntimeError("macOS packages can only be installed on macOS.")
-                self._run_installer(task, info, target)
+                self._run_with_retry(task, info, target)
         except (Cancelled, pipeline.Stopped):
             if created and target is not None and info["kind"] not in ("installer", "pkg"):
                 shutil.rmtree(target, ignore_errors=True)
@@ -887,6 +1023,54 @@ class Queue:
             for mount in mounts:
                 proc.run(["hdiutil", "detach", mount, "-quiet"], capture_output=True, timeout=120)
 
+    def _run_with_retry(self, task: Task, info: dict, target: Path | None) -> None:
+        """Run the installer; if it gets stuck or its unpacker fails, once more with its RAM limit.
+
+        Repack unpackers (Unarc, ISDone) run out of memory on some games and
+        then hang or stop with an error. FitGirl's installers have a box for
+        that, "Limit installer to 2 GB of RAM usage", and no switch for it,
+        so the second attempt shows the installer's pages, ticks the box,
+        unticks the extras and presses through by itself.
+        """
+        try:
+            self._run_installer(task, info, target)
+            return
+        except Stuck as exc:
+            why = str(exc)
+            if not self._can_retry(task, info):
+                raise RuntimeError(f"{why} It was stopped; try installing it again.") from exc
+        except RuntimeError:
+            why = memory_failure(self._install_log(task))
+            if not why or not self._can_retry(task, info):
+                raise
+        self._note(task, f"{why} Trying again with the installer's RAM limit ticked.")
+        self.emit("install-retry", f"{task.name}: trying again with the installer's RAM limit",
+                  task=task.id)
+        task.retried = task.ram_limit = task.auto_drive = True
+        task.mode = "classic"
+        task.progress = -1.0
+        task.message = "Trying again with the installer's RAM limit"
+        self._run_installer(task, info, target)
+
+    def _can_retry(self, task: Task, info: dict) -> bool:
+        """A repack installer (Inno Setup with .bin data next to it) not tried this way yet."""
+        if task.retried or task.ram_limit or not winproc.IS_WINDOWS:
+            return False
+        if info.get("framework") != "inno" or info.get("kind") != "installer":
+            return False
+        try:
+            folder = Path(info["source"]).parent
+            return any(p.suffix.lower() == ".bin" for p in folder.iterdir() if p.is_file())
+        except OSError:
+            return False
+
+    @staticmethod
+    def _install_log(task: Task) -> str:
+        try:
+            return (library.config_dir() / f"install-{task.id}.log").read_text("utf-8", "replace")
+        except OSError:
+            return ""
+
     def _run_installer(self, task: Task, info: dict, target: Path | None) -> None:
         log = ""
         if info["kind"] == "pkg":
@@ -906,11 +1090,17 @@ class Queue:
                 command = installers.quiet_command(info, run_target, log)
             else:
                 command = installers.classic_command(info, run_target)
+                if task.auto_drive and info.get("framework") == "inno":
+                    # Its pages are shown (the RAM limit is a box on one of
+                    # them) and pressed through; the log still says what it ran.
+                    log = str(library.config_dir() / f"install-{task.id}.log")
+                    command = dict(command, params=f"{command['params']} /SP- /NORESTART /LOG={installers._q(log)}")
 
         task.message = "Waiting for the current program to finish"
         with PROGRAM_LOCK:
             self._check(task)
             task.message = ("Installing quietly" if task.mode == "quiet"
+                            else "Installing with the installer's RAM limit" if task.auto_drive
                             else "The installer is open; answer it here")
             self._note(task, f"Running {Path(info['source']).name}"
                              f"{' ' + command['params'] if command['params'] else ''}")
@@ -940,10 +1130,22 @@ class Queue:
             # A store install keeps out of sight: consoles hidden, the store
             # in front, the page the installer opens closed again.
             tidy = embed.Tidy(tree, lambda name: bool(BROWSERS.match(name or ""))).start() \
-                if task.skip_finish and task.mode == "quiet" else None
+                if task.skip_finish and (task.mode == "quiet" or task.auto_drive) else None
+            # A person going through an installer's pages takes their time:
+            # only an install nobody has to answer is timed.
+            stall = StallWatch(task.stall_minutes if (task.mode == "quiet" or task.auto_drive) else 0,
+                               target, log, armed=not task.auto_drive)
+            stuck = ""
             try:
                 while tree.alive():
                     options.check(tree)
+                    options.advance(tree)
+                    if stall.stuck(tree.pids()) and not closed_at_finish:
+                        stuck = (f"The installer made no progress for {task.stall_minutes} minutes"
+                                 + (" even with its RAM limit." if task.ram_limit else "."))
+                        self._note(task, stuck)
+                        tree.terminate()
+                        break
                     if task.skip_finish and not closed_at_finish \
                             and embed.finished_page(tree.pids()):
                         # Seen twice in a row a moment apart, so a page that
@@ -998,6 +1200,8 @@ class Queue:
                     self._note(task, f"Removed the desktop shortcut {Path(shortcut).name}.")
         if task.cancel:
             raise Cancelled()
+        if stuck:
+            raise Stuck(stuck)
         if target is not None and _setting("clear_run_as_admin"):
             # Many repacks tick "run as administrator" on the game, which then
             # asks for permission at every start: a prompt Big Picture hides.

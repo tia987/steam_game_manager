@@ -402,17 +402,59 @@ def page_options(pids: set) -> list[dict]:
 
 def untick_option(option: dict) -> bool:
     """Untick one box from ``page_options``, as a click or Space would. True if it took."""
+    return set_option(option, False)
+
+
+def set_option(option: dict, checked: bool) -> bool:
+    """Tick or untick one box from ``page_options``. True if it is as wanted afterwards."""
     if not IS_WINDOWS:
         return False
     kid, index = option["hwnd"], option["index"]
     if index < 0:
         _send(kid, BM_CLICK)
-        return _send(kid, BM_GETCHECK) == 0
+        return (_send(kid, BM_GETCHECK) == 1) == checked
     _send(kid, LB_SETCURSEL, index)
     _send(kid, WM_KEYDOWN, VK_SPACE, 0x00390001)
     _send(kid, WM_KEYUP, VK_SPACE, 0xC0390001)
     after = _accessible_items(kid)
-    return index < len(after) and not after[index][1]
+    return index < len(after) and after[index][1] == checked
+
+
+# The buttons that move an installer on, in the order they are preferred.
+# A Yes/No question is only answered when it asks whether to install into a
+# folder that already exists (a second attempt always does); anything else
+# it asks waits for the person.
+ADVANCE_WORDS = ("install", "next", "ok", "continue")
+PUSH_STYLES = (0, 1, 11)       # BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW: not boxes or radios
+FOLDER_QUESTION = re.compile(r"(?i)already exists|install (?:to|into) (?:that|this) folder anyway|overwrite")
+TEXT_CLASSES = ("Static", "TNewStaticText", "TStaticText", "TLabel", "TNewMemo", "TRichEditViewer")
+
+
+def advance_button(pids: set) -> tuple[int, str]:
+    """The button that takes an installer to its next page, and its caption; (0, "") if none."""
+    if not IS_WINDOWS or not pids:
+        return 0, ""
+    for hwnd in _installer_windows(pids):
+        buttons = [(kid, _caption(kid)) for kid in _child_windows(hwnd)
+                   if _class(kid) in BUTTON_CLASSES and _IsWindowVisible(kid) and _IsWindowEnabled(kid)
+                   and (_GetLong(kid, GWL_STYLE) & BS_TYPEMASK) in PUSH_STYLES]
+        captions = {caption for _kid, caption in buttons}
+        if "yes" in captions and "no" in captions:
+            words = " ".join(_text(k) for k in _child_windows(hwnd) if _class(k) in TEXT_CLASSES)
+            words += " " + _text(hwnd)
+            if FOLDER_QUESTION.search(words):
+                return next(kid for kid, caption in buttons if caption == "yes"), "yes"
+            continue
+        for word in ADVANCE_WORDS:
+            for kid, caption in buttons:
+                if caption == word or caption.startswith(word + " "):
+                    return kid, caption
+    return 0, ""
+
+
+def press(hwnd: int) -> None:
+    if IS_WINDOWS and hwnd:
+        _send(hwnd, BM_CLICK)
 
 
 def finish_unticked(pids: set) -> dict:

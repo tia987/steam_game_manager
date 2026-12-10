@@ -94,6 +94,13 @@ def run(url: str, serve, prefer_window: bool = True, on_closing=None,
                 window.events.shown += shown
             except AttributeError:
                 pass
+        if os.name == "nt":
+            # A trailer on a game's page is started with the controller, which
+            # the engine does not count as a click, so it would refuse to play
+            # with sound. pywebview's own flag is kept; a value set by hand wins.
+            os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                                  "--disable-features=ElasticOverscroll "
+                                  "--autoplay-policy=no-user-gesture-required")
         webview.start()
         # Closing the window ends the program. The server runs on a daemon
         # thread, but a background job mid-flight can keep the process alive

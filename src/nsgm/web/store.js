@@ -173,6 +173,23 @@ function applyOverview(data) {
   renderGrid();
   renderSettings();
   loadCovers();
+  const fresh = data.wish_new || [];
+  if (fresh.length) {
+    toast(`From your wishlist, now in the store: ${fresh.slice(0, 3).join(", ")}${
+      fresh.length > 3 ? ` and ${fresh.length - 3} more` : ""}.`);
+  }
+}
+
+// A wishlist check in the background that changed the list redraws the
+// shelf, but not under a game's page or the keyboard: that waits.
+function noticeWishlist(changed) {
+  if (S.wishChanged === undefined || changed <= S.wishChanged) {
+    S.wishChanged = Math.max(S.wishChanged || 0, changed);
+    return;
+  }
+  if (S.detail || !$("keyboard").hidden) return;
+  S.wishChanged = changed;
+  loadOverview().catch(() => {});
 }
 
 function applyStatus(status, quiet = false) {
@@ -186,6 +203,7 @@ function applyStatus(status, quiet = false) {
   noticeInput();
   S.steamRunning = !!status.steam_running;
   noticeSync(status.sync || {});
+  noticeWishlist(status.wishlist_changed || 0);
   if (S.data) paintStreamWatch();
 
   for (const [id, job] of Object.entries(S.jobs)) {
@@ -273,11 +291,15 @@ function sortMode() {
   return (S.data && S.data.settings && S.data.settings.sort) || "newest";
 }
 
+const WISH = "\u0000wishlist";        // the shelf of wished-for games, among the tag chips
+
 function filtered() {
   const query = S.query.trim().toLowerCase();
   const found = S.games.filter((game) => {
     if (S.catalogue !== "all" && game.catalogue !== S.catalogue) return false;
-    if (S.tag !== "All" && !(game.tags || []).includes(S.tag)) return false;
+    if (S.tag === WISH) {
+      if (!game.wish) return false;
+    } else if (S.tag !== "All" && !(game.tags || []).includes(S.tag)) return false;
     if (!query) return true;
     const text = [game.name, game.blurb, game.catalogue_name, ...(game.tags || [])].join(" ").toLowerCase();
     return query.split(/\s+/).every((word) => text.includes(word));
@@ -320,7 +342,21 @@ function renderChips() {
   }
   const pool = S.games.filter((g) => S.catalogue === "all" || g.catalogue === S.catalogue);
   const tags = [...new Set(pool.flatMap((g) => g.tags || []))].sort();
-  if (S.tag !== "All" && !tags.includes(S.tag)) S.tag = "All";
+  const wished = pool.filter((g) => g.wish).length;
+  if (S.tag === WISH ? !wished : S.tag !== "All" && !tags.includes(S.tag)) S.tag = "All";
+  if (wished) {
+    const chip = make("button", "chip chip--wish nav", `\u2665 Wishlist \u00b7 ${wished}`);
+    chip.type = "button";
+    chip.dataset.key = "tag:wishlist";
+    chip.classList.toggle("is-on", S.tag === WISH);
+    chip.addEventListener("click", () => {
+      S.tag = S.tag === WISH ? "All" : WISH;
+      renderChips();
+      renderGrid();
+      focusOn(box.querySelector('[data-key="tag:wishlist"]'));
+    });
+    box.append(chip);
+  }
   for (const tag of ["All", ...tags]) {
     const chip = make("button", "chip nav", tag === "All" ? "All games" : tag);
     chip.type = "button";
@@ -415,6 +451,11 @@ function moreTiles(count = GRID_BATCH) {
     if (S.covers[game.id]) art.append(coverImage(S.covers[game.id]));
     const badge = make("span", "badge");
     badge.hidden = true;
+    if (game.wish) {
+      const heart = make("span", "tile__wish", "\u2665");
+      heart.title = game.wish === "steam" ? "On your Steam wishlist" : "Wished for";
+      art.append(heart);
+    }
     const bar = make("div", "tile__bar");
     bar.append(make("span"));
     bar.hidden = true;
@@ -498,10 +539,13 @@ async function openDetail(id) {
   cover.append(placeholder(game));
   if (S.covers[id]) cover.append(coverImage(S.covers[id]));
   showArt(id);
+  clearMore();
+  $("detailScroll").scrollTop = 0;
   $("detail").hidden = false;
   renderDetailState();
   focusFirst();
   updateHints();
+  loadMore(id);
 
   if (!S.detailArt[id]) {
     try {
@@ -513,6 +557,173 @@ async function openDetail(id) {
     } catch (error) {
       S.detailArt[id] = {};
     }
+  }
+}
+
+// ------------------------------------------------------------------ the Steam store page, below
+
+// Fetched when a page opens; the app keeps the last few in memory only, and
+// the pictures come straight from Steam into the window's memory cache.
+async function loadMore(id) {
+  if (S.data && S.data.settings && S.data.settings.steam_details === false) return;
+  let more = {};
+  try {
+    more = await api("/api/store/more", { id });
+  } catch (error) {
+    return;
+  }
+  if (S.detail !== id || !more || !more.appid) return;
+  renderMore(more);
+}
+
+function clearMore() {
+  const box = $("detailMore");
+  box.hidden = true;
+  box.innerHTML = "";          // its pictures go with it
+  S.viewerItems = [];
+}
+
+function fact(text, tone = "") {
+  return make("span", `fact${tone ? ` fact--${tone}` : ""}`, text);
+}
+
+function renderMore(more) {
+  const box = $("detailMore");
+  box.innerHTML = "";
+  const facts = make("div", "more__facts");
+  const reviews = more.reviews || {};
+  if (reviews.total) {
+    const tone = /positive/i.test(reviews.label) ? "good" : /mixed/i.test(reviews.label) ? "mixed" : "bad";
+    facts.append(fact(`${reviews.label} \u00b7 ${reviews.percent}% of ${reviews.total.toLocaleString()} reviews`, tone));
+  }
+  if (more.controller) {
+    facts.append(fact(more.controller === "full" ? "Full controller support" : "Partial controller support", "pad"));
+  }
+  if (more.metacritic) facts.append(fact(`Metacritic ${more.metacritic}`));
+  if (more.released) facts.append(fact(`Released ${more.released}`));
+  const makers = [...new Set([...(more.developers || []), ...(more.publishers || [])])];
+  if (makers.length) facts.append(fact(makers.join(", ")));
+  if ((more.genres || []).length) facts.append(fact(more.genres.join(" \u00b7 ")));
+  if ((more.features || []).length) facts.append(fact(more.features.join(" \u00b7 ")));
+  if (facts.children.length) box.append(facts);
+
+  // Screenshots, the trailer first: each opens full screen.
+  S.viewerItems = [];
+  if (more.movie && more.movie.url) {
+    S.viewerItems.push({ kind: "video", url: more.movie.url, thumb: more.movie.thumb, name: more.movie.name });
+  }
+  for (const shot of more.shots || []) S.viewerItems.push({ kind: "image", url: shot.full, thumb: shot.thumb });
+  if (S.viewerItems.length) {
+    box.append(make("h2", "more__title", more.movie && more.movie.url ? "Trailer and screenshots" : "Screenshots"));
+    const strip = make("div", "shots");
+    S.viewerItems.forEach((item, index) => {
+      const tile = make("button", `shot nav${item.kind === "video" ? " shot--movie" : ""}`);
+      tile.type = "button";
+      tile.dataset.key = `shot:${index}`;
+      tile.setAttribute("aria-label", item.kind === "video" ? "Play the trailer" : `Screenshot ${index + 1}`);
+      if (item.thumb) {
+        const img = document.createElement("img");
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.alt = "";
+        img.src = item.thumb;
+        tile.append(img);
+      }
+      tile.addEventListener("click", () => openViewer(index));
+      strip.append(tile);
+    });
+    box.append(strip);
+  }
+
+  const about = more.about || more.short;
+  if (about) {
+    box.append(make("h2", "more__title", "About"));
+    const block = make("div", "more__about nav");
+    block.tabIndex = 0;
+    block.dataset.key = "about";
+    block.append(make("p", "", about));
+    block.addEventListener("click", () => block.classList.toggle("is-open"));
+    box.append(block);
+  }
+
+  if ((more.minimum || []).length || (more.recommended || []).length) {
+    box.append(make("h2", "more__title", "System requirements"));
+    const req = make("div", "more__req nav");
+    req.tabIndex = 0;
+    req.dataset.key = "requirements";
+    for (const [title, lines] of [["Minimum", more.minimum || []], ["Recommended", more.recommended || []]]) {
+      if (!lines.length) continue;
+      const column = make("div");
+      column.append(make("h3", "", title));
+      const list = make("ul");
+      for (const line of lines) list.append(make("li", "", line));
+      column.append(list);
+      req.append(column);
+    }
+    box.append(req);
+  }
+  box.append(make("p", "more__source", "From the game's Steam store page."));
+  box.hidden = false;
+}
+
+// ------------------------------------------------------------------ full screen
+
+function openViewer(index) {
+  if (!S.viewerItems || !S.viewerItems.length) return;
+  S.viewerReturn = document.activeElement;
+  $("viewer").hidden = false;
+  showViewer(index);
+  focusOn($("viewerStage"), false);
+  updateHints();
+}
+
+function showViewer(index) {
+  const items = S.viewerItems;
+  S.viewerIndex = (index + items.length) % items.length;
+  const item = items[S.viewerIndex];
+  const image = $("viewerImage");
+  const video = $("viewerVideo");
+  stopVideo();
+  image.hidden = item.kind !== "image";
+  video.hidden = item.kind !== "video";
+  if (item.kind === "image") {
+    image.src = item.url;
+  } else {
+    image.removeAttribute("src");
+    video.src = item.url;
+    video.play().catch(() => {});
+  }
+  $("viewerHint").textContent = `${S.viewerIndex + 1} / ${items.length}`;
+  updateHints();
+}
+
+function stopVideo() {
+  const video = $("viewerVideo");
+  if (video.getAttribute("src")) {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();              // lets go of the stream and the decoder
+  }
+}
+
+function closeViewer() {
+  stopVideo();
+  $("viewerImage").removeAttribute("src");
+  $("viewer").hidden = true;
+  const back = S.viewerReturn && document.contains(S.viewerReturn) ? S.viewerReturn : null;
+  if (back) focusOn(back);
+  else focusFirst();
+  updateHints();
+}
+
+function viewerPress() {
+  const item = (S.viewerItems || [])[S.viewerIndex];
+  const video = $("viewerVideo");
+  if (item && item.kind === "video") {
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  } else {
+    closeViewer();
   }
 }
 
@@ -534,10 +745,18 @@ function showArt(id) {
 }
 
 function closeDetail() {
+  const id = S.detail;
   $("detail").hidden = true;
   S.detail = "";
+  clearMore();
+  if (S.gridStale) {          // a heart changed while the page was open
+    S.gridStale = false;
+    renderChips();
+    renderGrid();
+  }
+  const again = $("grid").querySelector(`.tile[data-id="${id}"]`);
   const back = S.lastFocus && document.contains(S.lastFocus) ? S.lastFocus
-    : $("grid").querySelector(".tile");
+    : again || $("grid").querySelector(".tile");
   if (back) focusOn(back);
   updateHints();
 }
@@ -607,7 +826,37 @@ function renderDetailState() {
   if (state.record && ["installed", "pending"].includes(state.kind)) {
     actions.append(button("Uninstall", "btn--big btn--quiet", () => confirmUninstall(id), "d:uninstall"));
   }
+  actions.append(wishButton(game));
   if (hadFocus && !$("detail").hidden) focusFirst();
+}
+
+function wishButton(game) {
+  const label = game.wish === "steam" ? "\u2665 On your Steam wishlist"
+    : game.wish === "here" ? "\u2665 Wished for" : "\u2661 Wish for it";
+  return button(label, "btn--big btn--quiet btn--wish", async () => {
+    if (game.wish === "steam") {
+      toast("It is on your Steam wishlist, which only changes on Steam.");
+      return;
+    }
+    try {
+      const result = await api("/api/store/wish", { id: game.id });
+      // Every catalogue's copy of the same game changes with it.
+      const key = game.wish_key || game.name.toLowerCase();
+      for (const other of S.games) {
+        if (other === game || (other.wish_key || other.name.toLowerCase()) === key) {
+          other.wish = result.wished ? "here" : "";
+          other.wish_key = key;
+        }
+      }
+      S.gridStale = true;
+      S.detailSignature = "";
+      renderDetailState();
+      focusOn($("detailActions").querySelector(".btn--wish"));
+      toast(result.wished ? "Wished for: it is on the Wishlist shelf now." : "No longer wished for.");
+    } catch (error) {
+      toast(error.message, "bad");
+    }
+  }, "d:wish");
 }
 
 // ------------------------------------------------------------------ actions
@@ -618,7 +867,7 @@ function installChoices(id) {
   S.choices = S.choices || {};
   if (!S.choices[id]) {
     const settings = (S.data && S.data.settings) || {};
-    S.choices[id] = { extras: !!settings.extras, verify: !!settings.verify };
+    S.choices[id] = { extras: !!settings.extras, verify: !!settings.verify, ram_limit: false };
   }
   return S.choices[id];
 }
@@ -635,6 +884,8 @@ function renderOptions(id, show) {
      "Off: the extra setups this game's installer starts are stopped."],
     ["verify", "Check the files afterwards",
      "Against the release's own list, quietly, instead of its checker window."],
+    ["ram_limit", "Limit the installer's RAM",
+     "Ticks the repack's \u201cLimit installer to 2 GB of RAM\u201d box. Slower; for installs that get stuck."],
   ];
   for (const [field, title, sub] of rows) {
     const row = make("button", "option nav");
@@ -830,6 +1081,36 @@ function leaveSteamStep() {
   ]);
 }
 
+function paintWishlist() {
+  const w = (S.data && S.data.wishlist) || {};
+  const state = $("wishState");
+  const missing = $("wishMissing");
+  $("wishSync").hidden = w.enabled === false;
+  if (w.enabled === false) {
+    state.textContent = w.wished_here ? `${w.wished_here} games wished for here.` : "";
+    missing.hidden = true;
+    return;
+  }
+  const when = w.synced ? ` Checked ${ago(w.synced)}.` : "";
+  state.textContent = w.error ? `${w.error}${when}`
+    : !w.synced ? "Not read yet."
+    : !w.count ? `${w.account ? `${w.account}'s` : "The"} Steam wishlist looks empty. If it is not, Steam is keeping it private: set Privacy \u2192 Game details to Public.${when}`
+    : `${w.account ? `${w.account}'s` : "Your"} Steam wishlist: ${w.count} games, ${w.available} of them in your catalogues.${when}`
+      + (w.wished_here ? ` ${w.wished_here} more wished for here.` : "");
+  missing.hidden = !(w.missing || []).length;
+  missing.textContent = (w.missing || []).length
+    ? `Not in your catalogues yet: ${w.missing.join(", ")}${w.missing_count > w.missing.length ? ` and ${w.missing_count - w.missing.length} more` : ""}.`
+    : "";
+}
+
+function ago(seconds) {
+  const minutes = Math.max(0, Math.round((Date.now() / 1000 - seconds) / 60));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours} hour${hours === 1 ? "" : "s"} ago` : `${Math.round(hours / 24)} days ago`;
+}
+
 function inputText() {
   const i = S.input || {};
   if (!i.readers) return "";
@@ -998,6 +1279,7 @@ function renderSettings() {
                              ["optGlyphs", settings.glyphs || "playstation"],
                              ["optSiteMethod", settings.site_method || "auto"],
                              ["optParallel", String(settings.parallel || 2)],
+                             ["optStall", String(settings.stall ?? 10)],
                              ["optDisconnect", settings.disconnect || "finish"],
                              ["optTorrentEngine", (settings.torrent || {}).engine || "builtin"]]) {
     for (const seg of $(id).querySelectorAll(".seg")) seg.classList.toggle("is-on", seg.dataset.value === value);
@@ -1005,6 +1287,9 @@ function renderSettings() {
   $("optKeep").setAttribute("aria-checked", settings.keep_downloads ? "true" : "false");
   $("optOptional").setAttribute("aria-checked", settings.optional_files ? "true" : "false");
   $("optMute").setAttribute("aria-checked", settings.mute_installers !== false ? "true" : "false");
+  $("optWishlist").setAttribute("aria-checked", settings.wishlist !== false ? "true" : "false");
+  $("optSteamDetails").setAttribute("aria-checked", settings.steam_details !== false ? "true" : "false");
+  paintWishlist();
   $("optExtras").setAttribute("aria-checked", settings.extras ? "true" : "false");
   $("optAdmin").setAttribute("aria-checked", settings.run_as_admin ? "true" : "false");
   $("adminState").textContent = settings.is_admin
@@ -1535,7 +1820,7 @@ function restoreFocus(container, key) {
 }
 
 function scopeRoot() {
-  for (const id of ["dialog", "keyboard", "installer", "detail"]) {
+  for (const id of ["dialog", "keyboard", "viewer", "installer", "detail"]) {
     if (!$(id).hidden) return $(id);
   }
   return $("app");
@@ -1577,12 +1862,25 @@ function focusFirst() {
 }
 
 function ensureVisible(node) {
-  const strip = node.closest(".chips");
+  const strip = node.closest(".chips, .shots");
   if (strip) {
     const s = strip.getBoundingClientRect();
     const r = node.getBoundingClientRect();
     if (r.left < s.left + 12) strip.scrollLeft -= s.left + 12 - r.left;
     else if (r.right > s.right - 12) strip.scrollLeft += r.right - s.right + 12;
+  }
+  const page = node.closest(".detail");
+  if (page) {                   // a game's page scrolls to what is chosen
+    const p = page.getBoundingClientRect();
+    const r = node.getBoundingClientRect();
+    // The button hints sit over the bottom of the page: what is chosen
+    // stays above them.
+    const hints = $("hints").getBoundingClientRect();
+    const bottom = Math.min(p.bottom, hints.height ? hints.top : p.bottom) - 24;
+    if (node.closest(".detail__first")) page.scrollTop = 0;
+    else if (r.top < p.top + 40) page.scrollTop -= p.top + 40 - r.top;
+    else if (r.bottom > bottom) page.scrollTop += r.bottom - bottom;
+    return;
   }
   const view = node.closest(".view");
   if (!view) return;
@@ -1677,6 +1975,7 @@ function cycleTab(step) {
 function back() {
   if (!$("dialog").hidden) { closeDialog(); return; }
   if (!$("keyboard").hidden) { kbDone(); return; }
+  if (!$("viewer").hidden) { closeViewer(); return; }
   if (!$("installer").hidden) {
     if (S.embed) S.installerHidden = S.embed.id;
     renderInstaller(S.embed);
@@ -1705,6 +2004,11 @@ function act(name) {
   if (installerRemote()) { remoteAct(name); return; }
   name = STICK[name] || name;
   const keyboard = !$("keyboard").hidden;
+  if (!$("viewer").hidden && $("dialog").hidden && !keyboard) {
+    if (name === "left" || name === "right") { showViewer(S.viewerIndex + (name === "left" ? -1 : 1)); return; }
+    if (name === "a") { viewerPress(); return; }
+    if (name === "up" || name === "down") return;
+  }
   switch (name) {
     case "up": case "down": case "left": case "right":
       move(name);
@@ -1754,6 +2058,9 @@ document.addEventListener("keydown", (event) => {
     if (event.key.length === 1) { event.preventDefault(); kbType(event.key); return; }
     if (event.key === "Backspace") { event.preventDefault(); kbBackspace(); return; }
     if (event.key === "Escape") { event.preventDefault(); kbDone(); return; }
+    // Enter (Moonlight's keyboard, a phone's, a real one) means "done typing",
+    // never "press the key that happens to be selected": that is the A button.
+    if (event.key === "Enter") { event.preventDefault(); kbDone(); return; }
   }
 
   if (installerRemote()) {
@@ -2078,6 +2385,10 @@ function updateHints() {
     hints = installerRemote()
       ? [["dpad", "Move"], ["a", "Press"], ["menu", "Next / OK"], ["x", "Type"], ["ls", "Lists"], ["b", "Hide"]]
       : [["a", "Select"], ["b", "Hide"]];
+  } else if (root === $("viewer")) {
+    const item = (S.viewerItems || [])[S.viewerIndex] || {};
+    hints = item.kind === "video" ? [["dpad", "More"], ["a", "Pause"], ["b", "Close"]]
+      : [["dpad", "More"], ["b", "Close"]];
   } else if (root === $("detail")) hints = [["a", "Select"], ["b", "Back"]];
   else {
     hints = [["a", S.tab === "discover" ? "Open" : "Select"], ["x", "Search"], ["y", "Downloads"],
@@ -2142,6 +2453,10 @@ function wire() {
     seg.dataset.key = `optParallel:${seg.dataset.value}`;
     seg.addEventListener("click", () => saveSettings({ parallel: Number(seg.dataset.value) }));
   }
+  for (const seg of $("optStall").querySelectorAll(".seg")) {
+    seg.dataset.key = `optStall:${seg.dataset.value}`;
+    seg.addEventListener("click", () => saveSettings({ stall: Number(seg.dataset.value) }));
+  }
   const PAGE_STEPS = [1, 2, 3, 5, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 5000];
   const stepPages = async (direction) => {
     const now = Number(S.data.settings.site_pages) || 10;
@@ -2182,6 +2497,30 @@ function wire() {
   $("optVerify").addEventListener("click", () => saveSettings({ verify: !S.data.settings.verify }));
   $("optMute").dataset.key = "optMute";
   $("optMute").addEventListener("click", () => saveSettings({ mute_installers: S.data.settings.mute_installers === false }));
+  $("optWishlist").dataset.key = "optWishlist";
+  $("optWishlist").addEventListener("click", async () => {
+    await saveSettings({ wishlist: S.data.settings.wishlist === false });
+    loadOverview().catch(() => {});
+  });
+  $("optSteamDetails").dataset.key = "optSteamDetails";
+  $("optSteamDetails").addEventListener("click", () => saveSettings({ steam_details: S.data.settings.steam_details === false }));
+  $("wishSync").dataset.key = "wishSync";
+  $("wishSync").addEventListener("click", async () => {
+    $("wishSync").disabled = true;
+    $("wishState").textContent = "Reading your Steam wishlist\u2026";
+    try {
+      applyOverview(await api("/api/store/wishlist/sync", {}));
+      const w = S.data.wishlist || {};
+      toast(w.error ? w.error : `Your Steam wishlist: ${w.count} games, ${w.available} of them here.`,
+            w.error ? "bad" : "good");
+    } catch (error) {
+      toast(error.message, "bad");
+    } finally {
+      $("wishSync").disabled = false;
+      focusOn($("wishSync"));
+    }
+  });
+  $("viewerStage").addEventListener("click", viewerPress);
   $("optOptional").dataset.key = "optOptional";
   $("optOptional").addEventListener("click", () => saveSettings({ optional_files: !S.data.settings.optional_files }));
   $("optKeep").dataset.key = "optKeep";

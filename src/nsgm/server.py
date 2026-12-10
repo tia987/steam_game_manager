@@ -1252,7 +1252,8 @@ class Handler(BaseHTTPRequestHandler):
             verify = payload.get("verify")
             return json_response(self, {"job": store.install(
                 gid, target, None if extras is None else bool(extras),
-                None if verify is None else bool(verify)).to_json()})
+                None if verify is None else bool(verify),
+                bool(payload.get("ram_limit"))).to_json()})
         if path == "/api/store/cancel":
             store.cancel(gid)
             return json_response(self, store.status())
@@ -1265,6 +1266,13 @@ class Handler(BaseHTTPRequestHandler):
             return json_response(self, store.covers(ids))
         if path == "/api/store/art":
             return json_response(self, store.detail_art(gid))
+        if path == "/api/store/more":
+            return json_response(self, store.game_more(gid))
+        if path == "/api/store/wish":
+            return json_response(self, store.toggle_wish(gid))
+        if path == "/api/store/wishlist/sync":
+            store.sync_wishlist(force=True)
+            return json_response(self, store.overview())
         if path == "/api/store/settings":
             return json_response(self, {"settings": store.save_store_settings(payload)})
         if path == "/api/store/catalogues/test":
